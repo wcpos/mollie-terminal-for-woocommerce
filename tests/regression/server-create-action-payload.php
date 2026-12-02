@@ -5,6 +5,7 @@ require_once __DIR__ . '/../../includes/Settings.php';
 require_once __DIR__ . '/../../includes/Utils/Money.php';
 require_once __DIR__ . '/../../includes/Services/MollieApiClient.php';
 require_once __DIR__ . '/../../includes/Services/MollieUnansweredException.php';
+require_once __DIR__ . '/../../includes/Services/MollieNotFoundException.php';
 require_once __DIR__ . '/../../includes/Services/TerminalService.php';
 require_once __DIR__ . '/../../includes/PaymentAttempt.php';
 require_once __DIR__ . '/../../includes/Legacy_Adoption.php';
@@ -50,6 +51,24 @@ $row['currency'] = 'EUR';
 $client->error = new InvalidArgumentException( 'bad request' );
 $result = $provider->create_reader_action( $row, 'term_A' );
 expect( is_wp_error( $result ) && 502 === $result->get_error_data()['status'] && empty( $result->get_error_data()['indeterminate'] ), 'client exceptions become provider errors' );
+foreach ( array( 400, 401, 403, 404, 405, 410, 415, 422 ) as $code ) {
+	$client->error = 404 === $code ? new WCPOS\WooCommercePOS\MollieTerminal\Services\MollieNotFoundException( 'Mollie says no.', 404 ) : new RuntimeException( 'Mollie says no.', $code );
+	$result = $provider->create_reader_action( $row, 'term_A' );
+	expect( is_wp_error( $result ) && 'wcpos_provider_error' === $result->get_error_code() && 'Mollie says no.' === $result->get_error_message()
+		&& 400 === $result->get_error_data()['status'] && ! array_key_exists( 'indeterminate', $result->get_error_data() )
+		&& array( 'code' => 'mollie_api_error', 'message' => 'Mollie says no.' ) === $result->get_error_data()['detail'], 'a documented Mollie refusal of the create ends the leg with a 400: ' . $code );
+}
+foreach ( array( 423, 0, 302 ) as $code ) {
+	$client->error = new RuntimeException( 'odd', $code );
+	$result = $provider->create_reader_action( $row, 'term_A' );
+	expect( is_wp_error( $result ) && 502 === $result->get_error_data()['status'] && ! array_key_exists( 'indeterminate', $result->get_error_data() ), 'an undocumented or statusless create error keeps the 502: ' . $code );
+}
+$client->error = null;
+$invalid_row = $row;
+$invalid_row['amount'] = '0.00';
+$calls_before = count( $client->calls );
+$result = $provider->create_reader_action( $invalid_row, 'term_A' );
+expect( is_wp_error( $result ) && 400 === $result->get_error_data()['status'] && 'amount_invalid' === $result->get_error_data()['detail']['code'] && $calls_before === count( $client->calls ), 'an amount refused before Mollie is asked ends the leg with a 400' );
 $client->error = new WCPOS\WooCommercePOS\MollieTerminal\Services\MollieUnansweredException( 'Response lost' );
 $result = $provider->create_reader_action( $row, 'term_A' );
 expect( is_wp_error( $result ) && true === $result->get_error_data()['indeterminate'] && 'mollie_unanswered' === $result->get_error_code(), 'an unanswered create is indeterminate: Free keeps the row and the replay reuses the Idempotency-Key' );
@@ -79,8 +98,24 @@ foreach ( array( array( new WP_Error( 'http_request_failed', 'timeout' ), true )
 	list( $GLOBALS['http_answer'], $unanswered ) = $case;
 	try { $real->create_payment( $payload, array(), $row['id'] ); expect( false, 'an error answer must throw' ); } catch ( Exception $e ) {
 		expect( $unanswered === ( $e instanceof WCPOS\WooCommercePOS\MollieTerminal\Services\MollieUnansweredException ), 'unanswered vs refused: ' . json_encode( $GLOBALS['http_answer'] instanceof WP_Error ? 'transport' : $GLOBALS['http_answer']['code'] ) );
+		expect( $unanswered || $GLOBALS['http_answer']['code'] === $e->getCode(), 'a refusal carries Mollie\'s status: ' . json_encode( $GLOBALS['http_answer'] instanceof WP_Error ? 'transport' : $GLOBALS['http_answer']['code'] ) );
 	}
 }
 $GLOBALS['http_answer'] = array( 'code' => 404, 'body' => '{"detail":"No payment exists with token tr_nope."}' );
 try { $real->get_payment( 'tr_nope' ); expect( false, 'a 404 must throw' ); } catch ( Exception $e ) { expect( $e instanceof WCPOS\WooCommercePOS\MollieTerminal\Services\MollieNotFoundException, 'a 404 is named' ); }
+$orders[123] = new PayloadOrder();
+$wired = new Provider( new Settings( array( 'mode' => 'live' ) ), $real );
+foreach ( array( array( 422, 400 ), array( 404, 400 ), array( 423, 502 ) ) as list( $code, $status ) ) {
+	$GLOBALS['http_answer'] = array( 'code' => $code, 'body' => '{"detail":"Mollie says no."}' );
+	$result = $wired->create_reader_action( $row, 'term_A' );
+	expect( is_wp_error( $result ) && $status === $result->get_error_data()['status'] && ! array_key_exists( 'indeterminate', $result->get_error_data() ) && 'Mollie says no.' === $result->get_error_message(), 'wired: ' . $code . ' create answer maps to ' . $status );
+}
+foreach ( array( 503, 409 ) as $code ) {
+	$GLOBALS['http_answer'] = array( 'code' => $code, 'body' => '{"detail":"Try again."}' );
+	$result = $wired->create_reader_action( $row, 'term_A' );
+	expect( is_wp_error( $result ) && 'mollie_unanswered' === $result->get_error_code() && true === $result->get_error_data()['indeterminate'] && 502 === $result->get_error_data()['status'], 'wired: an unanswered create stays indeterminate: ' . $code );
+}
+$GLOBALS['http_answer'] = array( 'code' => 422, 'body' => '{"detail":"Mollie says no."}' );
+$result = $wired->fetch( 'tr_x' );
+expect( is_wp_error( $result ) && 502 === $result->get_error_data()['status'] && ! array_key_exists( 'indeterminate', $result->get_error_data() ), 'wired: a refused fetch keeps the 502 because the leg may be live' );
 echo "server-create-action-payload ok\n";

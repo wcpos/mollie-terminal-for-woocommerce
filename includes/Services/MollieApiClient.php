@@ -73,9 +73,9 @@ class MollieApiClient {
 				throw new MollieUnansweredException( $message );
 			}
 			if ( 404 === $code ) {
-				throw new MollieNotFoundException( $message );
+				throw new MollieNotFoundException( $message, $code );
 			}
-			throw new RuntimeException( $message );
+			throw new RuntimeException( $message, $code );
 		}
 		Logger::log( sprintf( 'Mollie API request succeeded (%s %s).', $method, $path ), array( 'method' => $method, 'path' => $path, 'status' => $code ), 'debug' );
 		return $data;
