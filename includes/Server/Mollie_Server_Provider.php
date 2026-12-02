@@ -21,6 +21,13 @@ class Mollie_Server_Provider extends \WCPOS\WooCommercePOSPro\Payments\Server\Ab
 	private $client;
 	private $terminals;
 
+	/**
+	 * Mollie's documented error answers that refuse a request (docs.mollie.com/reference/handling-errors,
+	 * read 2026-12-02). 409 and 429 are absent: the client reads them as unanswered. A status Mollie does
+	 * not document, such as 423, is not a refusal and keeps the 502.
+	 */
+	private const REFUSED_STATUSES = array( 400, 401, 403, 404, 405, 410, 415, 422 );
+
 	public function __construct( ?Settings $settings = null, ?MollieApiClient $client = null, ?TerminalService $terminals = null ) {
 		$this->settings = $settings ?: new Settings();
 		$this->client = $client ?: new MollieApiClient( $this->settings->api_key() );
@@ -57,8 +64,8 @@ class Mollie_Server_Provider extends \WCPOS\WooCommercePOSPro\Payments\Server\Ab
 			try {
 				$amount = Money::to_mollie_value( $row['amount'], $row['currency'] );
 			} catch ( InvalidArgumentException $e ) {
-				if ( 'EUR' !== strtoupper( $row['currency'] ) ) { return self::provider_error( $e->getMessage(), 'currency_unsupported', 400 ); }
-				throw $e;
+				// Refused before Mollie is asked: no payment exists, so the leg ends with a 4xx.
+				return self::provider_error( $e->getMessage(), 'EUR' !== strtoupper( $row['currency'] ) ? 'currency_unsupported' : 'amount_invalid', 400 );
 			}
 			$order = wc_get_order( (int) $row['order_id'] );
 			if ( ! $order ) { return new \WP_Error( 'wcpos_order_not_found', __( 'Order not found.', 'mollie-terminal-for-woocommerce' ), array( 'status' => 404 ) ); }
@@ -90,7 +97,9 @@ class Mollie_Server_Provider extends \WCPOS\WooCommercePOSPro\Payments\Server\Ab
 			// Idempotency-Key (the row id), so Mollie hands back the payment the lost response made.
 			return $this->indeterminate( 'mollie_unanswered', $e->getMessage() );
 		} catch ( RuntimeException | InvalidArgumentException $e ) {
-			return self::provider_error( $e->getMessage() );
+			// Mollie refused the create, so no payment exists: a 4xx ends the leg and the client shows Mollie's
+			// message. Always 400: a client reads Mollie's own 401 or 403 as a lost register session.
+			return self::provider_error( $e->getMessage(), 'mollie_api_error', in_array( $e->getCode(), self::REFUSED_STATUSES, true ) ? 400 : 502 );
 		}
 	}
 
