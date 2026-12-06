@@ -230,7 +230,7 @@
 
 		var headers = {};
 		if (root.getAttribute('data-pos') === '1') {
-			// Lets woocommerce_pos_request() identify this AJAX call as coming
+			// Lets wcpos_request() identify this AJAX call as coming
 			// from the POS, so paid responses carry the POS thank-you URL.
 			headers['X-WCPOS'] = '1';
 		}
