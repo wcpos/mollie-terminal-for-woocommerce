@@ -43,7 +43,7 @@ class WebhookHandler {
 				return;
 			}
 			// Asked again after the call to Mollie: adoption may have run meanwhile. The reconciler
-			// repeats the check under its completion claim, which adoption shares.
+			// repeats the check under Free's order lock, which adoption takes too.
 			if ( Legacy_Adoption::owned_by_pro( $order, $payment_id ) ) {
 				Logger::log( 'Mollie webhook for an attempt WooCommerce POS adopted meanwhile; left to the POS.', array( 'payment_id' => $payment_id ), 'info' );
 				return;

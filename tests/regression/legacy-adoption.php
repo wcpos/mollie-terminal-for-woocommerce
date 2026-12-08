@@ -1,7 +1,7 @@
 <?php
 // On upgrade, open terminal attempts the old panel left mid-flight are folded into Pro's ledger
 // once, by their Mollie payment id, bounded to the orders snapshotted (as ids) when the pass began,
-// under Free's order lock and the old paths' completion claim, on a fresh read; final attempts and
+// under Free's order lock (the one the old paths complete under), on a storage read; final attempts and
 // paid orders are skipped (a QR attempt left open is adopted too). Under the QR carve-out nothing
 // is adopted. Pro owns an adopted payment while its row is live.
 function expect( $condition, $message = 'expectation failed' ) { if ( ! $condition ) { fwrite( STDERR, $message . "\n" ); exit( 1 ); } }
@@ -27,7 +27,7 @@ use WCPOS\WooCommercePOS\Payments\Contract\Order_Lock;
 $GLOBALS['orders'] = new class() implements ArrayAccess {
 	public function offsetExists( $id ): bool { return isset( $GLOBALS['by_id'][ $id ] ) || isset( $GLOBALS['fresh'][ $id ] ); }
 	#[\ReturnTypeWillChange]
-	public function offsetGet( $id ) { return ( Order_Lock::$held ? ( $GLOBALS['fresh'][ $id ] ?? $GLOBALS['by_id'][ $id ] ?? null ) : ( $GLOBALS['by_id'][ $id ] ?? null ) ); }
+	public function offsetGet( $id ) { return ( Order_Lock::$held ? ( array_key_exists( $id, $GLOBALS['fresh'] ) ? $GLOBALS['fresh'][ $id ] : ( $GLOBALS['by_id'][ $id ] ?? null ) ) : ( $GLOBALS['by_id'][ $id ] ?? null ) ); }
 	public function offsetSet( $id, $value ): void { $GLOBALS['by_id'][ $id ] = $value; }
 	public function offsetUnset( $id ): void { unset( $GLOBALS['by_id'][ $id ] ); }
 };
@@ -134,22 +134,24 @@ Legacy_Adoption::upgrade();
 expect( 26 === count( $GLOBALS['adopted'] ) && 'tr_125' === $GLOBALS['adopted'][25][2] && 1 === count( $GLOBALS['queries'] ), 'the next request drains the snapshot without querying again' );
 expect( Legacy_Adoption::VERSION === $GLOBALS['options']['mtfwc_adoption_version'], 'the pass finishes once the queue is empty' );
 
-// 4. A held order lock, or a completion claim another request holds, keeps the entry queued; Pro
-//    refusing the adoption drops it.
-reset_state( array( new WC_Order( 30, 'tr_busy' ), new WC_Order( 31, 'tr_refused' ), new WC_Order( 32, 'tr_completing' ) ) );
+// 4. A held order lock (a till, or an old-path completion, at work on the order) keeps the entry
+//    queued; Pro refusing the adoption drops it.
+reset_state( array( new WC_Order( 30, 'tr_busy' ), new WC_Order( 31, 'tr_refused' ) ) );
 Order_Lock::$refuse = array( 30 );
-$GLOBALS['wpdb']->rows['mtfwc_lock_order_32_complete_payment'] = json_encode( array( 'token' => 'other', 'expires_at' => time() + 60 ) );
 $GLOBALS['adopt_answer'] = new WP_Error( 'wcpos_adopt_unsupported', 'no adapter' );
 Legacy_Adoption::upgrade();
-expect( array( 30 => 1, 32 => 1 ) === $GLOBALS['options']['mtfwc_adoption_queue'], 'a held lock or a completion in flight keeps the entry queued; a refusal drops it' );
-expect( array( 31, 32 ) === Order_Lock::$locked && array( array( 31, Settings::GATEWAY_ID, 'tr_refused', '12.50', 'EUR' ) ) === $GLOBALS['adopted'], 'the busy orders were not adopted' );
-expect( isset( $GLOBALS['wpdb']->rows['mtfwc_lock_order_32_complete_payment'] ), 'the other request\'s claim is left standing' );
-// 4b. Pro throwing is final for that order too: dropped, the claim released, never retried on every request.
+expect( array( 30 => 1 ) === $GLOBALS['options']['mtfwc_adoption_queue'], 'a held lock keeps the entry queued; a refusal drops it' );
+expect( array( 31 ) === Order_Lock::$locked && array( array( 31, Settings::GATEWAY_ID, 'tr_refused', '12.50', 'EUR' ) ) === $GLOBALS['adopted'], 'the busy order was not adopted' );
+// 4a. An order gone from storage when the lock is taken is skipped and leaves the queue; the pass goes on.
+reset_state( array( new WC_Order( 33, 'tr_gone' ), new WC_Order( 34, 'tr_here' ) ), array( 33 => null ) );
+Legacy_Adoption::upgrade();
+expect( array( array( 34, Settings::GATEWAY_ID, 'tr_here', '12.50', 'EUR' ) ) === $GLOBALS['adopted'] && Legacy_Adoption::VERSION === $GLOBALS['options']['mtfwc_adoption_version'], 'an order gone from storage is skipped and the pass finishes' );
+// 4b. Pro throwing is final for that order too: dropped, never retried on every request.
 reset_state( array( new WC_Order( 35, 'tr_throws' ) ) );
 $GLOBALS['adopt_answer'] = new RuntimeException( 'boom' );
 function wcpos_pro_adopt_legacy_attempt_throwing() {}
 $result = Legacy_Adoption::adopt_order( 35 );
-expect( is_wp_error( $result ) && 'mtfwc_adoption_failed' === $result->get_error_code() && array() === $GLOBALS['wpdb']->rows, 'an exception from Pro is a final refusal and the claim is released' );
+expect( is_wp_error( $result ) && 'mtfwc_adoption_failed' === $result->get_error_code() && array() === $GLOBALS['wpdb']->rows, 'an exception from Pro is a final refusal' );
 Legacy_Adoption::upgrade();
 expect( Legacy_Adoption::VERSION === $GLOBALS['options']['mtfwc_adoption_version'], 'the pass finishes past an order Pro threw on' );
 

@@ -19,28 +19,24 @@ require_once __DIR__ . '/../../includes/Server/Pos_Reader_Settings.php';
 use WCPOS\WooCommercePOS\MollieTerminal\Server\Pos_Reader_Settings as Readers;
 use WCPOS\WooCommercePOS\MollieTerminal\Settings;
 define( 'MTFWC_VERSION', 'test-version' );
-$option = 'woocommerce_pos_settings_payment_gateways';
+// Pro's reader-settings writer (Reader_Curation::save(), Pro 2.0.9): it merges into Free's gateway
+// settings through the Section, which sanitizes (drops empty and non-string reader ids) and keeps the
+// other gateways' settings. Each call is recorded here.
+function wcpos_pro_save_reader_settings( string $gateway_id, array $values, bool $overwrite = true ): void { $GLOBALS['reader_saves'][] = array( $gateway_id, $values, $overwrite ); }
+function last_reader_save(): array { return end( $GLOBALS['reader_saves'] ); }
 $gateway = Settings::GATEWAY_ID;
 $legacy = array( 'default_terminal_id' => 'term_A', 'enabled_terminals' => array( 'term_B' ), 'lock_terminal' => 'yes' );
 $options[ 'woocommerce_' . $gateway . '_settings' ] = $legacy;
-$options[$option] = array( 'gateways' => array( 'cash' => array( 'enabled' => true ) ), 'other' => 'preserved' );
 Readers::migrate_once();
-expect( array( 'default_reader' => 'term_A', 'allowed_readers' => array( 'term_B' ), 'lock_to_default' => true ) === $options[$option]['gateways'][$gateway], 'migrate raw values without default appended' );
+expect( array( array( $gateway, array( 'default_reader' => 'term_A', 'allowed_readers' => array( 'term_B' ), 'lock_to_default' => true ), false ) ) === $reader_saves, 'the one-time seed sends the raw values, without the default appended, and fills only missing keys' );
 expect( MTFWC_VERSION === get_option( Readers::MIGRATED_OPTION ), 'migration marker' );
-$before = $options[$option];
 $options[ 'woocommerce_' . $gateway . '_settings' ] = array();
 Readers::migrate_once();
-expect( $before === $options[$option], 'second migration is a no-op' );
-delete_option( Readers::MIGRATED_OPTION );
-$options[ 'woocommerce_' . $gateway . '_settings' ] = $legacy;
-$options[$option]['gateways'][$gateway] = array( 'default_reader' => 'pos_choice', 'enabled' => true );
-Readers::migrate_once();
-expect( array( 'default_reader' => 'pos_choice', 'enabled' => true, 'allowed_readers' => array( 'term_B' ), 'lock_to_default' => true ) === $options[$option]['gateways'][$gateway], 'merchant POS value preserved, absent keys filled' );
+expect( 1 === count( $reader_saves ), 'second migration is a no-op' );
 Readers::mirror( new Settings( array( 'default_terminal_id' => 'term_C', 'enabled_terminals' => array( 'term_D' ), 'lock_terminal' => 'no' ) ) );
-expect( array( 'default_reader' => 'term_C', 'enabled' => true, 'allowed_readers' => array( 'term_D' ), 'lock_to_default' => false ) === $options[$option]['gateways'][$gateway], 'save overwrites all reader fields only' );
-expect( array( 'enabled' => true ) === $options[$option]['gateways']['cash'] && 'preserved' === $options[$option]['other'], 'other settings preserved' );
+expect( array( $gateway, array( 'default_reader' => 'term_C', 'allowed_readers' => array( 'term_D' ), 'lock_to_default' => false ), true ) === last_reader_save(), 'a save overwrites the reader fields' );
 Readers::mirror( new Settings( array( 'default_terminal_id' => '', 'enabled_terminals' => '', 'lock_terminal' => 'yes' ) ) );
-expect( array() === $options[$option]['gateways'][$gateway]['allowed_readers'] && false === $options[$option]['gateways'][$gateway]['lock_to_default'], 'empty raw multiselect becomes array, lock needs a default' );
+expect( array( '' ) === last_reader_save()[1]['allowed_readers'] && false === last_reader_save()[1]['lock_to_default'], 'an empty raw multiselect goes as a list (Free drops the empty id); a lock needs a default' );
 require_once __DIR__ . '/../../includes/Server/Registration.php';
 require_once __DIR__ . '/../../includes/Server/Mollie_Server_Provider.php';
 require_once __DIR__ . '/../../includes/Gateway.php';
@@ -55,11 +51,11 @@ foreach ( array( 'default_terminal_id', 'lock_terminal' ) as $field ) {
 }
 $options[ 'woocommerce_' . $gateway . '_settings' ] = $legacy;
 $ui->mirror_pos_reader_settings();
-expect( array( 'term_B' ) === $options[$option]['gateways'][$gateway]['allowed_readers'], 'mirror reads saved allowlist even when field omitted' );
+expect( array( 'term_B' ) === last_reader_save()[1]['allowed_readers'], 'mirror reads saved allowlist even when field omitted' );
 ob_start(); $ui->admin_options(); $html = ob_get_clean();
 expect( false !== strpos( $html, 'wcpos/v2/payments/webhook?provider=mollie' ), 'Pro diagnostics URL' );
 expect( false === strpos( $html, 'legacy checkout only' ), 'no Pro-less guidance: the gateway does not exist without Pro' );
 $options[ 'woocommerce_' . $gateway . '_settings' ] = array();
 $ui->mirror_pos_reader_settings();
-expect( array() === $options[$option]['gateways'][$gateway]['allowed_readers'] && '' === $options[$option]['gateways'][$gateway]['default_reader'], 'every save mirrors' );
+expect( array() === last_reader_save()[1]['allowed_readers'] && '' === last_reader_save()[1]['default_reader'], 'every save mirrors' );
 echo "server-reader-settings ok\n";

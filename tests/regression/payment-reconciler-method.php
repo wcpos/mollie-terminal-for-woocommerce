@@ -1,6 +1,7 @@
 <?php
 function expect( $condition, $message = 'expectation failed' ) { if ( ! $condition ) { fwrite( STDERR, $message . "\n" ); exit( 1 ); } }
 
+require_once __DIR__ . '/stubs/complete-order.php';
 require_once __DIR__ . '/../../includes/Settings.php';
 require_once __DIR__ . '/../../includes/Utils/Money.php';
 require_once __DIR__ . '/../../includes/PaymentAttempt.php';
@@ -22,8 +23,12 @@ class FakeOrderForMethodVerification {
 			if ( '' !== $method ) { $this->meta[ PaymentAttempt::META_CURRENT_PAYMENT_METHOD ] = $method; }
 		}
 		if ( $history ) { $this->meta[ PaymentAttempt::META_ATTEMPTS ] = $history; }
+		$GLOBALS['method_order'] = $this;
 	}
 	public function get_id() { return 321; }
+	public function get_status() { return 'pending'; }
+	public function has_status( $statuses ) { return in_array( 'pending', (array) $statuses, true ); }
+	public function get_payment_method_title() { return $this->payment_method_title; }
 	public $payment_method = '';
 	public $payment_method_title = '';
 	public function get_payment_method() { return $this->payment_method; }
@@ -42,6 +47,9 @@ class FakeOrderForMethodVerification {
 	public function set_transaction_id( $id ) { $this->transaction_id = $id; }
 	public function payment_complete( $id ) { $this->transaction_id = $id; }
 }
+
+// Free's storage read goes through wc_get_order(): the order the case built.
+function wc_get_order( $id ) { return $GLOBALS['method_order'] ?? false; }
 
 function reconcile_method( string $recorded, string $remote, array $qr_methods = array( 'ideal', 'bancontact' ) ): array {
 	$order = new FakeOrderForMethodVerification( $recorded );

@@ -1,6 +1,9 @@
 <?php
 namespace WCPOS\WooCommercePOS\MollieTerminal;
 
+use WCPOS\WooCommercePOS\Payments\Contract\Ledger;
+use WCPOS\WooCommercePOS\Payments\Contract\Ledger_Persistence_Exception;
+
 /**
  * Fold attempts the old order-pay panel left mid-flight into Pro's ledger on upgrade: one pass,
  * 25 orders per request, from a snapshot of order ids taken when the pass begins, and again for
@@ -121,7 +124,7 @@ final class Legacy_Adoption {
 		$page = array_slice( $queue, 0, self::PAGE_SIZE, true );
 		foreach ( $page as $order_id => $unused ) {
 			$result = self::adopt_order( (int) $order_id );
-			if ( is_wp_error( $result ) && in_array( $result->get_error_code(), array( 'wcpos_payment_locked', 'mtfwc_adoption_no_lock', 'mtfwc_adoption_completing' ), true ) ) {
+			if ( is_wp_error( $result ) && in_array( $result->get_error_code(), array( 'wcpos_payment_locked', 'mtfwc_adoption_no_lock' ), true ) ) {
 				// A held lock is a till at work on that order: it stays in the queue for the next
 				// request. Any other refusal is final for this order and is logged.
 				Logger::log( 'Legacy Mollie adoption deferred for order ' . $order_id . ': ' . $result->get_error_code(), array( 'order_id' => (int) $order_id ), 'info' );
@@ -141,7 +144,7 @@ final class Legacy_Adoption {
 
 	/**
 	 * Adopt the order's open terminal attempt, if it has one Pro does not own yet: under Free's
-	 * per-order lock, on a fresh read, and under the old paths' own completion claim. Run by the
+	 * per-order lock, the one the old paths complete a paid payment under, on a storage read. Run by the
 	 * upgrade pass for each snapshotted order, and by Pro's panel before it renders, so an attempt
 	 * the pass has not reached yet (or one a QR switch-off left behind) is Pro's before the page
 	 * can offer a second charge.
@@ -163,23 +166,20 @@ final class Legacy_Adoption {
 		return self::with_order_lock(
 			$order_id,
 			static function () use ( $order_id ) {
-				// Read the order under the lock and judge that copy: an open attempt (terminal or QR)
-				// on an order still waiting for payment, not adopted yet. A final attempt, a paid
-				// order or a leg a till recorded meanwhile is left alone.
-				$fresh = wc_get_order( $order_id );
-				if ( ! $fresh ) {
+				// Read the order from storage under the lock, past the copy read above, and judge that
+				// copy: an open attempt (terminal or QR) on an order still waiting for payment, not
+				// adopted yet. A final attempt, a paid order, a leg a till recorded meanwhile, or an
+				// order gone from storage is left alone.
+				try {
+					$fresh = Ledger::instance()->fresh( $order_id );
+				} catch ( Ledger_Persistence_Exception $e ) {
 					return null;
 				}
 				$ref = self::action_ref( $fresh );
 				if ( '' === $ref || self::is_adopted( $ref ) || $fresh->is_paid() || ! $fresh->needs_payment() ) {
 					return null;
 				}
-				// The old paths complete a paid payment under their own per-order claim; while one
-				// holds it this attempt is mid-completion, and the caller tries again later. Anything
-				// Pro refuses or throws is final for this order: logged, never retried on every request.
-				if ( ! PaymentLock::acquire( $order_id, 'complete_payment' ) ) {
-					return new \WP_Error( 'mtfwc_adoption_completing', 'A completion of this payment is in progress.' );
-				}
+				// Anything Pro refuses or throws is final for this order: logged, never retried on every request.
 				try {
 					$row = wcpos_pro_adopt_legacy_attempt( $fresh, Settings::GATEWAY_ID, $ref, (string) $fresh->get_total(), $fresh->get_currency() );
 					if ( is_array( $row ) ) {
@@ -189,8 +189,6 @@ final class Legacy_Adoption {
 					return $row;
 				} catch ( \Throwable $e ) {
 					return new \WP_Error( 'mtfwc_adoption_failed', $e->getMessage() );
-				} finally {
-					PaymentLock::release( $order_id, 'complete_payment' );
 				}
 			}
 		);

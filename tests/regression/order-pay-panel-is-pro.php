@@ -45,6 +45,7 @@ class WC_Payment_Gateway {
 require_once __DIR__ . '/support/fake-wpdb.php';
 require_once __DIR__ . '/stubs/wcpos-pro-server.php';
 require_once __DIR__ . '/stubs/order-lock.php';
+require_once __DIR__ . '/stubs/ledger.php';
 function sanitize_key( $key ) { return $key; }
 function wp_json_encode( $value ) { return json_encode( $value ); }
 class SilentLoggerForPanel { public function log( $level, $message, $context = array() ) {} }

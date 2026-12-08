@@ -12,6 +12,7 @@ function wc_get_logger() { return new NoopWooLoggerForAbandon(); }
 function admin_url( $path = '' ) { return 'https://webshop.example.org/wp-admin/' . ltrim( $path, '/' ); }
 function add_query_arg( array $args, $url ) { return $url . ( false === strpos( $url, '?' ) ? '?' : '&' ) . http_build_query( $args ); }
 
+require_once __DIR__ . '/stubs/complete-order.php';
 require_once __DIR__ . '/../../includes/Settings.php';
 require_once __DIR__ . '/../../includes/Logger.php';
 require_once __DIR__ . '/../../includes/Utils/Money.php';
@@ -39,11 +40,13 @@ class FakeOrderForAbandon {
 	public function get_id() { return 5555; }
 	public $status = 'pending';
 	public function get_status() { return $this->status; }
+	public function has_status( $statuses ) { return in_array( $this->status, (array) $statuses, true ); }
 	public $payment_method = '';
 	public $payment_method_title = '';
 	public function get_payment_method() { return $this->payment_method; }
 	public function set_payment_method( $m ) { $this->payment_method = (string) $m; }
 	public function set_payment_method_title( $t ) { $this->payment_method_title = (string) $t; }
+	public function get_payment_method_title() { return $this->payment_method_title; }
 	public function get_total() { return '0.01'; }
 	public function get_currency() { return 'EUR'; }
 	public function get_transaction_id() { return $this->transaction_id; }
@@ -65,8 +68,12 @@ class ScriptedMollieClient extends MollieApiClient {
 	public function cancel_payment( string $payment_id ): array { $this->cancel_calls++; return array( 'id' => $payment_id, 'status' => 'canceled' ); }
 }
 
+// Free's storage read (Ledger::fresh()) goes through wc_get_order(): the stored copy a case sets in
+// $GLOBALS['mtfwc_fresh_order'], else the order the case seeded.
+function wc_get_order( $id ) { return $GLOBALS['mtfwc_fresh_order'] ?? $GLOBALS['mtfwc_order'] ?? false; }
 function seed_order(): FakeOrderForAbandon {
 	$order = new FakeOrderForAbandon();
+	$GLOBALS['mtfwc_order'] = $order;
 	$order->meta[ PaymentAttempt::META_CURRENT_ATTEMPT_ID ] = 'attempt-uuid';
 	$order->meta[ PaymentAttempt::META_CURRENT_PAYMENT_ID ] = 'tr_open';
 	$order->meta[ PaymentAttempt::META_CURRENT_TERMINAL_ID ] = 'term_default';
@@ -97,8 +104,6 @@ expect( array( 'tr_open' ) === PaymentAttempt::abandoned( $order ), 'abandon mus
 // under the cancel lock: a payable order, or a different current payment, is
 // skipped before Mollie is asked anything.
 require_once __DIR__ . '/../../includes/PaymentCleanup.php';
-// reload_order() reads the order afresh through wc_get_order(); unset, the caller's copy is used.
-function wc_get_order( $id ) { return $GLOBALS['mtfwc_fresh_order'] ?? false; }
 $order  = seed_order();
 $order->status = 'pending';
 $client = new ScriptedMollieClient( array( array( 'id' => 'tr_open', 'status' => 'open', 'isCancelable' => true ) ) );

@@ -1,6 +1,6 @@
 <?php
 // An attempt Pro adopted on upgrade is Pro's leg: the stale-payment sweep neither cancels nor
-// completes it (the abandoned list included), the completion claim completes nothing for it, a tab
+// completes it (the abandoned list included), the host step's completion completes nothing for it, a tab
 // still on the old panel is refused (and under Pro's panel no old start is accepted at all), and the
 // legacy webhook acknowledges its delivery without calling Mollie. The order-status cleanup still
 // cancels it when the order leaves the payable state: Pro voids its leg only on cancelled or failed.
@@ -48,6 +48,7 @@ function wp_kses_post( $text ) { return $text; }
 require_once __DIR__ . '/stubs/wcpos-pro-server.php';
 require_once __DIR__ . '/stubs/ledger.php';
 require_once __DIR__ . '/stubs/order-lock.php';
+require_once __DIR__ . '/stubs/complete-order.php';
 function wc_get_orders( $args ) { return ( $GLOBALS['order'] ?? null ) && ( $GLOBALS['order']->meta[ '_mtfwc_current_payment_id' ] ?? null ) === ( $args['meta_value'] ?? null ) ? array( $GLOBALS['order'] ) : array(); }
 require_once __DIR__ . '/../../includes/Settings.php';
 require_once __DIR__ . '/../../includes/Logger.php';
@@ -162,12 +163,13 @@ expect( 'adopted' === $results['tr_adopted'] && 'error' === $results['tr_other']
 expect( array( 'https://api.mollie.com/v2/payments/tr_other' ) === $GLOBALS['http'], 'Mollie is asked about the other entry only' );
 expect( array( 'tr_other' ) === PaymentAttempt::abandoned( $abandoned ), 'the adopted entry is forgotten from the abandoned list' );
 
-// The completion claim: a paid payment adopted while this request was asking Mollie is left to Pro.
+// The completion (Pro's host step, under Free's order lock): a paid payment adopted while this request
+// was asking Mollie is left to Pro.
 $racing = open_attempt( 'tr_adopted', 10 );
 $racing->completed = 0;
 $GLOBALS['order'] = $racing;
 $result = ( new \WCPOS\WooCommercePOS\MollieTerminal\PaymentReconciler( new \WCPOS\WooCommercePOS\MollieTerminal\Settings() ) )->reconcile( $racing, array( 'id' => 'tr_adopted', 'status' => 'paid', 'amount' => array( 'value' => '10.00', 'currency' => 'EUR' ) ), 'webhook' );
-expect( array( 'status' => 'pending', 'completing' => true, 'retry_allowed' => false ) === $result && 0 === $racing->completed, 'the reconciler completes nothing for an adopted payment under its claim' );
+expect( array( 'status' => 'pending', 'completing' => true, 'retry_allowed' => false ) === $result && 0 === $racing->completed, 'the reconciler completes nothing for an adopted payment under the lock' );
 
 // Under Pro's panel no old-panel start is accepted, adopted attempt or none; poll and cancel of an
 // attempt Pro did not adopt go on.
