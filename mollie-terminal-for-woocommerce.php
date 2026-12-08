@@ -74,7 +74,8 @@ function init(): void {
 		add_action(
 			'admin_notices',
 			static function (): void {
-				echo '<div class="notice notice-error"><p>' . esc_html__( 'Mollie Terminal for WooCommerce needs WooCommerce POS Pro 2.0.0 or newer.', 'mollie-terminal-for-woocommerce' ) . '</p></div>';
+				/* translators: %s: the WooCommerce POS Pro version this extension requires. */
+				echo '<div class="notice notice-error"><p>' . esc_html( sprintf( __( 'Mollie Terminal for WooCommerce needs WooCommerce POS Pro %s or newer.', 'mollie-terminal-for-woocommerce' ), Server\Registration::REQUIRED_PRO_VERSION ) ) . '</p></div>';
 			}
 		);
 		return;

@@ -2,58 +2,81 @@
 namespace WCPOS\WooCommercePOS\MollieTerminal;
 
 use WCPOS\WooCommercePOS\MollieTerminal\Utils\Money;
+use WCPOS\WooCommercePOS\Payments\Contract\Ledger;
 
 class PaymentReconciler {
-	// Covers payment_complete() (status, stock, emails); a dead request's claim
-	// can be taken over after this interval.
-	private const COMPLETE_LOCK_TTL = 120;
-
 	private $settings;
 	public function __construct( ?Settings $settings = null ) { $this->settings = $settings ?: new Settings(); }
 
+	/**
+	 * A paid payment completes its order through Pro's host step: under Free's per-order lock (the one
+	 * ledger writes and adoption take), on a storage read, after its paid check, so webhook, poll and
+	 * sweep complete an order at most once. The adoption check, the verification and the attempt's
+	 * status run as its prepare. An order gone from storage throws Free's Ledger_Persistence_Exception;
+	 * every entry point (webhook, AJAX, sweep, cleanup) catches it.
+	 */
 	public function reconcile( $order, array $payment, string $source ): array {
 		if ( 'paid' !== ( $payment['status'] ?? 'unknown' ) ) {
 			return $this->apply_payment( $order, $payment, $source );
 		}
 		$order_id = (int) $order->get_id();
-		$claim = PaymentLock::claim( $order_id, 'complete_payment', self::COMPLETE_LOCK_TTL );
-		if ( PaymentLock::ACQUIRED !== $claim ) {
-			return $this->unclaimed_paid_result( $order, $payment, $source, $claim );
+		$payment_id = PaymentAttempt::payment_id( $payment );
+		$answer = null;
+		$fresh = null;
+		$result = wcpos_pro_complete_order( $order_id, Settings::GATEWAY_ID, $this->settings->title(), $payment_id, function ( $read ) use ( $payment, $source, &$answer, &$fresh ) {
+			$fresh = $read;
+			$answer = $this->settle_paid( $read, $payment, $source );
+			return null === $answer ? true : new \WP_Error( 'mtfwc_not_completed', 'The paid payment does not complete this order.' );
+		} );
+		if ( 'busy' === $result ) {
+			return $this->unclaimed_paid_result( $order, $payment, $source );
 		}
-		try {
-			// The claim serializes completion across webhook, poll and sweep.
-			// Reload: this request may hold a copy from before another completed it (#21).
-			$fresh = self::reload_order( $order );
-			// Adoption takes this same claim: a payment WooCommerce POS adopted while this request
-			// was asking Mollie is the POS's leg now, and this path completes nothing for it.
-			if ( class_exists( Legacy_Adoption::class ) && Legacy_Adoption::owned_by_pro( $fresh, PaymentAttempt::payment_id( $payment ) ) ) {
-				Logger::log( 'Mollie Terminal payment adopted by WooCommerce POS meanwhile; left to the POS.', array( 'order_id' => $order_id, 'payment_id' => PaymentAttempt::payment_id( $payment ), 'source' => $source ), 'info' );
-				return array( 'status' => 'pending', 'completing' => true, 'retry_allowed' => false );
-			}
-			return $this->apply_payment( $fresh, $payment, $source );
-		} finally {
-			PaymentLock::release( $order_id, 'complete_payment' );
+		if ( 'completed' === $result ) {
+			$fresh->add_order_note( sprintf( 'Mollie Terminal payment completed via %s.', $source ) );
+			PaymentAttempt::forget_abandoned( $fresh, $payment_id );
+			return array( 'status' => 'paid' );
 		}
+		if ( 'already_paid' === $result ) {
+			// Paid before this request took the lock: answered from storage as before (idempotent, or a
+			// conflict noted). Unpaid again by now (a status changed by hand): the next poll completes it.
+			$answer = $this->settle_paid( Ledger::instance()->fresh( $order_id ), $payment, $source ) ?? array( 'status' => 'pending', 'completing' => true, 'retry_allowed' => false );
+		}
+		return $answer;
 	}
 
 	/**
-	 * Answer for a paid payment this request could not claim. Holding the claim
-	 * proves nothing: its holder may die before payment_complete(), and on a DB
-	 * error nobody holds it. Report paid only when the database shows the order
-	 * completed by this payment. Otherwise stay non-terminal ('completing' tells
-	 * the panel a cancel did not cancel) so the poll keeps polling and takes over
-	 * once an abandoned claim expires.
+	 * The answer for a paid payment on an order read from storage, or null when this payment completes
+	 * it: not WooCommerce POS's leg, verified, the order unpaid and in a status payment_complete() acts on.
 	 */
-	private function unclaimed_paid_result( $order, array $payment, string $source, string $claim ): array {
-		$context = array( 'order_id' => (int) $order->get_id(), 'payment_id' => PaymentAttempt::payment_id( $payment ), 'source' => $source );
-		if ( PaymentLock::ERROR === $claim ) {
-			Logger::log( 'Mollie Terminal payment completion could not be claimed (database error); will retry.', $context, 'error' );
-		} else {
-			Logger::log( 'Mollie Terminal payment completion already in progress for this order.', $context, 'info' );
-			$order = self::reload_order( $order );
-			if ( $order->is_paid() && $order->get_transaction_id() === PaymentAttempt::payment_id( $payment ) ) {
-				return array( 'status' => 'paid', 'idempotent' => true );
-			}
+	private function settle_paid( $order, array $payment, string $source ): ?array {
+		$payment_id = PaymentAttempt::payment_id( $payment );
+		// Adoption takes the same lock: a payment WooCommerce POS adopted while this request was asking
+		// Mollie is the POS's leg now, and this path completes nothing for it.
+		if ( class_exists( Legacy_Adoption::class ) && Legacy_Adoption::owned_by_pro( $order, $payment_id ) ) {
+			Logger::log( 'Mollie Terminal payment adopted by WooCommerce POS meanwhile; left to the POS.', array( 'order_id' => (int) $order->get_id(), 'payment_id' => $payment_id, 'source' => $source ), 'info' );
+			return array( 'status' => 'pending', 'completing' => true, 'retry_allowed' => false );
+		}
+		$answer = $this->apply_payment( $order, $payment, $source );
+		// payment_complete() changes nothing from any other status (refunded, for one): never report that as paid.
+		if ( null === $answer && ! $order->has_status( apply_filters( 'woocommerce_valid_order_statuses_for_payment_complete', array( 'on-hold', 'pending', 'failed', 'cancelled' ), $order ) ) ) {
+			$order->add_order_note( sprintf( 'Mollie Terminal payment paid via %s, but the order is %s, so it was not completed.', $source, $order->get_status() ) );
+			PaymentAttempt::forget_abandoned( $order, $payment_id );
+			return array( 'status' => 'conflict' );
+		}
+		return $answer;
+	}
+
+	/**
+	 * Answer for a paid payment this request could not complete: Free's order lock stayed busy (another
+	 * completion, or a ledger write). Busy proves nothing: report paid only when storage shows the order
+	 * completed by this payment. Otherwise stay non-terminal ('completing' tells the panel a cancel did
+	 * not cancel) so the poll keeps polling and completes it once the lock is free.
+	 */
+	private function unclaimed_paid_result( $order, array $payment, string $source ): array {
+		Logger::log( 'Mollie Terminal payment completion already in progress for this order; will retry.', array( 'order_id' => (int) $order->get_id(), 'payment_id' => PaymentAttempt::payment_id( $payment ), 'source' => $source ), 'info' );
+		$order = Ledger::instance()->fresh( (int) $order->get_id() );
+		if ( $order->is_paid() && $order->get_transaction_id() === PaymentAttempt::payment_id( $payment ) ) {
+			return array( 'status' => 'paid', 'idempotent' => true );
 		}
 		if ( ! $this->verify_payment( $order, $payment )['valid'] ) {
 			return array( 'status' => 'pending', 'retry_allowed' => false );
@@ -61,37 +84,8 @@ class PaymentReconciler {
 		return array( 'status' => 'pending', 'completing' => true, 'retry_allowed' => false );
 	}
 
-	/**
-	 * Callers that keep working on an order after reconcile() use this to reload it.
-	 * Clears the post cache, the HPOS order cache, the HPOS datastore cache and the HPOS meta cache, then force-reads meta.
-	 * The meta cache is cleared directly because the datastore skips it when the row-cache delete fails (#25).
-	 */
-	public static function reload_order( $order ) {
-		$id = $order->get_id();
-		if ( function_exists( 'clean_post_cache' ) ) { clean_post_cache( $id ); }
-		if ( function_exists( 'wc_get_container' ) && class_exists( \Automattic\WooCommerce\Caches\OrderCache::class ) ) {
-			wc_get_container()->get( \Automattic\WooCommerce\Caches\OrderCache::class )->remove( $id );
-		}
-		if ( function_exists( 'wc_get_container' ) && class_exists( \Automattic\WooCommerce\Internal\DataStores\Orders\OrdersTableDataStore::class ) ) {
-			$data_store = wc_get_container()->get( \Automattic\WooCommerce\Internal\DataStores\Orders\OrdersTableDataStore::class );
-			if ( method_exists( $data_store, 'clear_cached_data' ) ) {
-				$data_store->clear_cached_data( array( $id ) );
-			}
-		}
-		if ( function_exists( 'wc_get_container' ) && class_exists( \Automattic\WooCommerce\Internal\DataStores\Orders\OrdersTableDataStoreMeta::class ) ) {
-			$meta_store = wc_get_container()->get( \Automattic\WooCommerce\Internal\DataStores\Orders\OrdersTableDataStoreMeta::class );
-			if ( method_exists( $meta_store, 'clear_cached_data' ) ) {
-				$meta_store->clear_cached_data( array( $id ) );
-			}
-		}
-		$fresh = function_exists( 'wc_get_order' ) ? wc_get_order( $id ) : false;
-		if ( is_object( $fresh ) && method_exists( $fresh, 'read_meta_data' ) ) {
-			$fresh->read_meta_data( true );
-		}
-		return is_object( $fresh ) ? $fresh : $order;
-	}
-
-	private function apply_payment( $order, array $payment, string $source ): array {
+	/** Null only for a verified paid payment on an unpaid order: reconcile() completes it through Pro's host step. */
+	private function apply_payment( $order, array $payment, string $source ): ?array {
 		$verification = $this->verify_payment( $order, $payment );
 		$status = (string) ( $payment['status'] ?? 'unknown' );
 		// A stored "paid" means "verified, complete the order": the sweep recovers it
@@ -101,7 +95,7 @@ class PaymentReconciler {
 		PaymentAttempt::update_status( $order, $payment, $unverified ? PaymentAttempt::STATUS_PAID_UNVERIFIED : '' );
 		// Whatever resolved it — webhook, poll, cancel or the stale sweep — a
 		// payment in a final state no longer needs the sweep to chase it. A verified
-		// paid one is forgotten only once its order is completed, below, so the
+		// paid one is forgotten only once its order is completed (reconcile()), so the
 		// abandoned-payment sweep can still recover a completion that died.
 		if ( PaymentAttempt::is_final( $status ) && ( 'paid' !== $status || $unverified ) ) {
 			PaymentAttempt::forget_abandoned( $order, PaymentAttempt::payment_id( $payment ) );
@@ -112,7 +106,8 @@ class PaymentReconciler {
 			return array( 'status' => 'verification_failed', 'payment_status' => $status, 'errors' => $verification['errors'] );
 		}
 		if ( 'paid' === $status ) {
-			$result = $this->complete_paid_order( $order, $payment, $source );
+			if ( ! $order->is_paid() ) { return null; }
+			$result = $this->paid_order_result( $order, PaymentAttempt::payment_id( $payment ) );
 			PaymentAttempt::forget_abandoned( $order, PaymentAttempt::payment_id( $payment ) );
 			return $result;
 		}
@@ -166,22 +161,10 @@ class PaymentReconciler {
 		return in_array( $payment_id, PaymentAttempt::abandoned( $order ), true ) ? '' : null;
 	}
 
-	private function complete_paid_order( $order, array $payment, string $source ): array {
-		$payment_id = PaymentAttempt::payment_id( $payment );
-		if ( $order->is_paid() ) {
-			if ( $order->get_transaction_id() === $payment_id ) { return array( 'status' => 'paid', 'idempotent' => true ); }
-			$order->add_order_note( 'Mollie Terminal payment paid but order already paid by another transaction.' );
-			$order->save();
-			return array( 'status' => 'conflict' );
-		}
-		// The pay form never runs for a Mollie payment, so nothing else stamps the
-		// gateway on the order; do it here so payment_complete() resolves the
-		// WooCommerce POS order status for this gateway, not an empty/default one.
-		PaymentAttempt::claim_order_gateway( $order, $this->settings->title() );
-		$order->set_transaction_id( $payment_id );
-		$order->payment_complete( $payment_id );
-		$order->add_order_note( sprintf( 'Mollie Terminal payment completed via %s.', $source ) );
+	private function paid_order_result( $order, string $payment_id ): array {
+		if ( $order->get_transaction_id() === $payment_id ) { return array( 'status' => 'paid', 'idempotent' => true ); }
+		$order->add_order_note( 'Mollie Terminal payment paid but order already paid by another transaction.' );
 		$order->save();
-		return array( 'status' => 'paid' );
+		return array( 'status' => 'conflict' );
 	}
 }

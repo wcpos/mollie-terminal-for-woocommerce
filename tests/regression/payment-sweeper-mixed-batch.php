@@ -13,10 +13,11 @@ function __( $text, $domain = null ) { return $text; }
 function wp_json_encode( $value ) { return json_encode( $value ); }
 class NoopWooLoggerForMixedBatch { public function log( $level, $message, $context = array() ) {} }
 function wc_get_logger() { return new NoopWooLoggerForMixedBatch(); }
-// Every load reads the stored row, like a request after reload_order() cleared its caches.
+// Every load reads the stored row, as Free's storage read (Ledger::fresh()) does.
 function wc_get_order( $id ) { return isset( $GLOBALS['mixed_rows'][ $id ] ) ? new FakeMixedBatchOrder( $GLOBALS['mixed_rows'][ $id ] ) : false; }
 
 require_once __DIR__ . '/support/fake-wpdb.php';
+require_once __DIR__ . '/stubs/complete-order.php';
 require_once __DIR__ . '/../../includes/Settings.php';
 require_once __DIR__ . '/../../includes/Logger.php';
 require_once __DIR__ . '/../../includes/PaymentAttempt.php';
@@ -49,6 +50,8 @@ class FakeMixedBatchOrder {
 	public function get_payment_method() { return $this->row['payment_method']; }
 	public function get_payment_method_title() { return $this->row['payment_method_title']; }
 	public function is_paid() { return in_array( $this->row['status'], array( 'processing', 'completed' ), true ); }
+	public function get_status() { return $this->row['status']; }
+	public function has_status( $statuses ) { return in_array( $this->row['status'], (array) $statuses, true ); }
 	public function read_meta_data( $force_read = false ) {}
 	public function add_order_note( $note ) { $GLOBALS['mixed_notes'][] = $note; }
 	public function update_meta_data( $key, $value ) { $this->row['meta'][ $key ] = $value; $this->changed_meta[ $key ] = true; }
@@ -131,5 +134,27 @@ foreach ( $cases as $label => $outcomes ) {
 	expect( 'paid' === $history['tr_A'], "$label: the attempt history must keep the paid status (history: " . json_encode( $history ) . ')' );
 	expect( $outcomes['tr_B'] === $history['tr_B'], "$label: the attempt history must record the other payment's final status" );
 }
+
+// An order deleted while the sweep works on it: Free's storage read throws for it, and the sweep counts
+// the order as swept and goes on, with nothing completed and no exception out of the run.
+$GLOBALS['mixed_rows'] = array(
+	4242 => array(
+		'status' => 'pending',
+		'transaction_id' => '',
+		'payment_method' => '',
+		'payment_method_title' => '',
+		'meta' => array(
+			PaymentAttempt::META_ATTEMPTS => array( mixed_attempt( 'tr_A' ) ),
+			PaymentAttempt::META_ABANDONED_PAYMENT_IDS => array( 'tr_A' ),
+		),
+	),
+);
+$GLOBALS['mixed_payment_complete_calls'] = 0;
+$client = new FakeMixedBatchClient();
+$client->payments['tr_A'] = mixed_payment( 'tr_A', 'paid' );
+$copy = wc_get_order( 4242 );
+unset( $GLOBALS['mixed_rows'][4242] );
+expect( true === ( new PaymentSweeper( new MolliePaymentService( $client, new Settings( array( 'mode' => 'live' ) ) ) ) )->sweep_order( $copy ), 'a deleted order is counted as swept, and no exception leaves the sweep' );
+expect( 0 === $GLOBALS['mixed_payment_complete_calls'], 'nothing is completed for a deleted order' );
 
 echo "payment-sweeper-mixed-batch ok\n";

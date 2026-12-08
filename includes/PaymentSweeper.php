@@ -4,6 +4,8 @@ namespace WCPOS\WooCommercePOS\MollieTerminal;
 use Exception;
 use WCPOS\WooCommercePOS\MollieTerminal\Services\MollieApiClient;
 use WCPOS\WooCommercePOS\MollieTerminal\Services\MolliePaymentService;
+use WCPOS\WooCommercePOS\Payments\Contract\Ledger;
+use WCPOS\WooCommercePOS\Payments\Contract\Ledger_Persistence_Exception;
 
 /**
  * Backstop for payments that were never resolved in the browser.
@@ -156,8 +158,13 @@ class PaymentSweeper {
 		$swept = $this->sweep_abandoned( $order );
 		// Resolving an abandoned payment can complete the order on a re-read copy (#21).
 		// Continue from the database's version so a stale copy is neither saved nor used to cancel a paid order's current attempt.
+		// An order deleted meanwhile is done with; the rest of the batch goes on.
 		if ( $swept ) {
-			$order = PaymentReconciler::reload_order( $order );
+			try {
+				$order = Ledger::instance()->fresh( (int) $order->get_id() );
+			} catch ( Ledger_Persistence_Exception $e ) {
+				return $swept;
+			}
 		}
 		if ( $order->is_paid() ) { return $swept; }
 		$current = PaymentAttempt::current( $order );
@@ -202,7 +209,7 @@ class PaymentSweeper {
 		Logger::log( 'Sweeping abandoned Mollie terminal payments.', array( 'order_id' => (int) $order->get_id(), 'payment_ids' => PaymentAttempt::abandoned( $order ) ), 'info' );
 		try {
 			$results = $this->service()->cancel_abandoned_payments( $order );
-			$order = PaymentReconciler::reload_order( $order );
+			$order = Ledger::instance()->fresh( (int) $order->get_id() );
 			foreach ( $results as $payment_id => $outcome ) {
 				if ( 'still_open' === $outcome ) { continue; }
 				$order->add_order_note( sprintf( 'Mollie Terminal: abandoned payment %s resolved by automatic cleanup (result: %s).', $payment_id, $outcome ) );

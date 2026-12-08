@@ -8,7 +8,8 @@ require_once __DIR__ . '/support/fake-wpdb.php';
 // a POS order paid by Mollie kept an empty or default (cash) method and always
 // landed on the default status, "Completed", whatever the merchant configured.
 // The gateway is claimed only once Mollie confirms the payment: an abandoned
-// attempt must not leave Mollie on an order that is then paid another way.
+// attempt must not leave Mollie on an order that is then paid another way. The claim itself is Pro's
+// host step (stubs/complete-order.php, as Pro 2.0.9 does it): this script pins what Mollie hands it.
 function expect( $condition, $message = 'expectation failed' ) { if ( ! $condition ) { fwrite( STDERR, $message . "\n" ); exit( 1 ); } }
 
 function __( $text, $domain = null ) { return $text; }
@@ -18,12 +19,14 @@ function wc_get_logger() { return new NoopWooLoggerForClaim(); }
 function admin_url( $path = '' ) { return 'https://webshop.example.org/wp-admin/' . ltrim( $path, '/' ); }
 function add_query_arg( array $args, $url ) { return $url . ( false === strpos( $url, '?' ) ? '?' : '&' ) . http_build_query( $args ); }
 
+require_once __DIR__ . '/stubs/complete-order.php';
 require_once __DIR__ . '/../../includes/Settings.php';
 require_once __DIR__ . '/../../includes/Logger.php';
 require_once __DIR__ . '/../../includes/Utils/Money.php';
 require_once __DIR__ . '/../../includes/PaymentLock.php';
 require_once __DIR__ . '/../../includes/PaymentAttempt.php';
 require_once __DIR__ . '/../../includes/PaymentReconciler.php';
+require_once __DIR__ . '/../../includes/Legacy_Adoption.php';
 require_once __DIR__ . '/../../includes/Services/MollieApiClient.php';
 require_once __DIR__ . '/../../includes/Services/TerminalService.php';
 require_once __DIR__ . '/../../includes/Services/MolliePaymentService.php';
@@ -46,7 +49,9 @@ class FakeOrderForClaim {
 	public $payment_method_title = '';
 	public $transaction_id = '';
 	public $method_seen_by_payment_complete = null;
-	public function __construct( string $payment_method = '' ) { $this->payment_method = $payment_method; }
+	public function __construct( string $payment_method = '' ) { $this->payment_method = $payment_method; $GLOBALS['claim_order'] = $this; }
+	public function get_status() { return 'pending'; }
+	public function has_status( $statuses ) { return in_array( 'pending', (array) $statuses, true ); }
 	public function get_id() { return 321; }
 	public function get_total() { return '12.34'; }
 	public function get_currency() { return 'EUR'; }
@@ -66,6 +71,9 @@ class FakeOrderForClaim {
 	public function set_payment_method_title( $title ) { $this->payment_method_title = (string) $title; }
 	public function payment_complete( $id ) { $this->method_seen_by_payment_complete = $this->payment_method; $this->transaction_id = $id; $this->saves++; }
 }
+
+// Free's storage read goes through wc_get_order(): the order the case built.
+function wc_get_order( $id ) { return $GLOBALS['claim_order'] ?? false; }
 
 class ClaimMollieClient extends MollieApiClient {
 	public function __construct() {}
@@ -116,14 +124,5 @@ $order = new FakeOrderForClaim( '' );
 PaymentAttempt::record_new( $order, array( 'id' => 'tr_claim', 'status' => 'open', 'amount' => array( 'value' => '12.34', 'currency' => 'EUR' ) ), 'term_1', 'live', 'pointofsale' );
 ( new PaymentReconciler( new Settings( array( 'mode' => 'live', 'title' => 'Pin / QR' ) ) ) )->reconcile( $order, paid_payment(), 'poll' );
 expect( 'Pin / QR' === $order->get_payment_method_title(), 'the configured gateway title should be used' );
-
-// A custom title is never overwritten once the order is ours, but an empty one is filled.
-$order = new FakeOrderForClaim( Settings::GATEWAY_ID );
-$order->set_payment_method_title( 'Custom label' );
-PaymentAttempt::claim_order_gateway( $order, 'Mollie Terminal' );
-expect( 'Custom label' === $order->get_payment_method_title(), 'an order already on this gateway keeps its title' );
-$order = new FakeOrderForClaim( Settings::GATEWAY_ID );
-PaymentAttempt::claim_order_gateway( $order, 'Mollie Terminal' );
-expect( 'Mollie Terminal' === $order->get_payment_method_title(), 'an order already on this gateway with no title gets one' );
 
 echo "payment-method-claim ok\n";

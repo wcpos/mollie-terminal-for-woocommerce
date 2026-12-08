@@ -10,6 +10,7 @@ use WCPOS\WooCommercePOS\MollieTerminal\PaymentLock;
 use WCPOS\WooCommercePOS\MollieTerminal\PaymentReconciler;
 use WCPOS\WooCommercePOS\MollieTerminal\Settings;
 use WCPOS\WooCommercePOS\MollieTerminal\Utils\Money;
+use WCPOS\WooCommercePOS\Payments\Contract\Ledger;
 
 /** A start refused before anything was created (the till took the sale): the panel gets a 409, not a 500. */
 class StartRefusedException extends RuntimeException {}
@@ -98,7 +99,7 @@ class MolliePaymentService {
 				return $create();
 			}
 			$result = Legacy_Adoption::with_order_lock( (int) $order->get_id(), function () use ( $order, $create ) {
-				if ( Legacy_Adoption::has_live_row( PaymentReconciler::reload_order( $order ) ) ) {
+				if ( Legacy_Adoption::has_live_row( Ledger::instance()->fresh( (int) $order->get_id() ) ) ) {
 					throw new StartRefusedException( Legacy_Adoption::till_message() );
 				}
 				return $create();
@@ -163,7 +164,7 @@ class MolliePaymentService {
 	public function cancel_order_payment( $order, string $only_payment_id = '' ): array {
 		return PaymentLock::with_lock( (int) $order->get_id(), 'cancel_payment', function () use ( $order, $only_payment_id ) {
 			if ( '' !== $only_payment_id ) {
-				$order = PaymentReconciler::reload_order( $order );
+				$order = Ledger::instance()->fresh( (int) $order->get_id() );
 				if ( ! in_array( (string) $order->get_status(), PaymentCleanup::NON_PAYABLE, true ) ) {
 					Logger::log( 'Mollie terminal cancel skipped: the order is payable again.', array( 'order_id' => (int) $order->get_id(), 'status' => (string) $order->get_status() ), 'info' );
 					return array( 'status' => 'skipped' );
@@ -249,7 +250,7 @@ class MolliePaymentService {
 				// reconcile() saves a paid result on a re-read copy, not on $order (#21).
 				// Carry the database's version forward so a later payment's save cannot
 				// write back stale attempt history and abandoned IDs, resurrecting a paid one (#27).
-				$order = PaymentReconciler::reload_order( $order );
+				$order = Ledger::instance()->fresh( (int) $order->get_id() );
 			}
 			return $results;
 		} );

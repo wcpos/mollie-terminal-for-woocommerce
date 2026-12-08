@@ -27,11 +27,17 @@ function wc_get_orders( $args ) {
 	$GLOBALS['sweeper_fetched'][ $args['meta_key'] ] = ( $GLOBALS['sweeper_fetched'][ $args['meta_key'] ] ?? 0 ) + count( $batch );
 	return $batch;
 }
+// Free's storage read (Ledger::fresh()) goes through here: the stored copy a case sets, else the
+// latest order the script made with that id (the sweep's own copy is the stored one).
 function wc_get_order( $id ) {
 	$fresh = $GLOBALS['sweeper_fresh_order'] ?? null;
-	return $fresh && $fresh->get_id() === $id ? $fresh : false;
+	if ( $fresh && $fresh->get_id() === $id ) { return $fresh; }
+	foreach ( array_reverse( $GLOBALS['sweeper_made'] ?? array() ) as $order ) {
+		if ( $order->get_id() === $id ) { return $order; }
+	}
+	return false;
 }
-function clean_post_cache( $id ) {}
+require_once __DIR__ . '/stubs/ledger.php';
 
 require_once __DIR__ . '/../../includes/Settings.php';
 require_once __DIR__ . '/../../includes/Logger.php';
@@ -91,6 +97,7 @@ class CountingCancelService extends MolliePaymentService {
 
 function make_sweeper_order( string $status, int $age_seconds, bool $paid = false ): FakeOrderForSweeper {
 	$order = new FakeOrderForSweeper();
+	$GLOBALS['sweeper_made'][] = $order;
 	$order->paid = $paid;
 	if ( '' !== $status ) {
 		$order->meta[ PaymentAttempt::META_CURRENT_PAYMENT_ID ] = 'tr_sweep';
