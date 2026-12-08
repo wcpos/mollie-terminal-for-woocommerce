@@ -477,6 +477,21 @@ $GLOBALS['mtfwc_order_rows'][38029]['status'] = 'cancelled';
 $reopened = $reconciler->reconcile( wc_get_order( 38029 ), $payment, 'webhook' );
 expect( 'paid' === $reopened['status'] && 1 === $GLOBALS['mtfwc_payment_complete_calls'] && 'processing' === $GLOBALS['mtfwc_order_rows'][38029]['status'], 'a paid payment on a cancelled order completes it once' );
 
+// Scenario 7b: Pro found the order already paid (cash), and an abandoned payment turns out paid. Its
+// attempt status and the conflict note are written under Free's order lock, as the old completion claim
+// serialized them, so two such payments cannot overwrite each other's attempt history.
+reset_race_order();
+$GLOBALS['mtfwc_order_rows'][38029]['status'] = 'processing';
+$GLOBALS['mtfwc_order_rows'][38029]['transaction_id'] = 'cash';
+$GLOBALS['mtfwc_order_rows'][38029]['meta'][ PaymentAttempt::META_ATTEMPTS ] = array( array( 'payment_id' => $payment['id'], 'method' => 'pointofsale', 'status' => 'abandoned' ) );
+$saved_under_lock = array();
+$GLOBALS['mtfwc_on_save'] = function () use ( &$saved_under_lock ) { $saved_under_lock[] = Order_Lock::$held; };
+$cash_conflict = $reconciler->reconcile( wc_get_order( 38029 ), $payment, 'webhook' );
+$GLOBALS['mtfwc_on_save'] = null;
+expect( array( 'status' => 'conflict' ) === $cash_conflict && 0 === $GLOBALS['mtfwc_payment_complete_calls'], 'a paid payment on an order paid in cash is a conflict and completes nothing' );
+expect( array() !== $saved_under_lock && ! in_array( false, $saved_under_lock, true ), 'the attempt status and conflict note are saved under the order lock (saves: ' . json_encode( $saved_under_lock ) . ')' );
+expect( 'paid' === $GLOBALS['mtfwc_order_rows'][38029]['meta'][ PaymentAttempt::META_ATTEMPTS ][0]['status'], 'the attempt is stored paid' );
+
 // Scenario 8: an order gone from storage. Free's storage read throws Ledger_Persistence_Exception, which
 // the reconciler lets through to its entry point (the webhook, AJAX, sweep and cleanup paths all catch
 // it); nothing is completed.

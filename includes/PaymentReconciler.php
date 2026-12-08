@@ -37,9 +37,15 @@ class PaymentReconciler {
 			return array( 'status' => 'paid' );
 		}
 		if ( 'already_paid' === $result ) {
-			// Paid before this request took the lock: answered from storage as before (idempotent, or a
-			// conflict noted). Unpaid again by now (a status changed by hand): the next poll completes it.
-			$answer = $this->settle_paid( Ledger::instance()->fresh( $order_id ), $payment, $source ) ?? array( 'status' => 'pending', 'completing' => true, 'retry_allowed' => false );
+			// Paid before this request took the lock: answered from storage under the lock, as the old claim
+			// serialized it (idempotent, or a conflict noted), so two payments' history writes cannot
+			// overwrite each other. Unpaid again by now (a status changed by hand): the next poll completes it.
+			$answer = Legacy_Adoption::with_order_lock( $order_id, function () use ( $order_id, $payment, $source ) {
+				return $this->settle_paid( Ledger::instance()->fresh( $order_id ), $payment, $source ) ?? array( 'status' => 'pending', 'completing' => true, 'retry_allowed' => false );
+			} );
+			if ( is_wp_error( $answer ) ) {
+				return $this->unclaimed_paid_result( $order, $payment, $source );
+			}
 		}
 		return $answer;
 	}
