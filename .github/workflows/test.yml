@@ -18,18 +18,18 @@ jobs:
         php: ['7.4', '8.3']
     steps:
       - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup PHP ${{ matrix.php }}
-        uses: shivammathur/setup-php@bf6b4fbd49ca58e4608c9c89fba0b8d90bd2a39f # v2.35.5
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2.41.0
         with:
           php-version: ${{ matrix.php }}
           coverage: none
 
       - name: Setup Node
-        uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
 
@@ -51,6 +51,6 @@ jobs:
     # Pro's provider conformance suite (see tests/conformance/), run by the shared workflow with Pro
     # main as a sibling plugin. A Dependabot run gets no Actions secrets, so it cannot run there.
     if: github.actor != 'dependabot[bot]'
-    uses: wcpos/.github/.github/workflows/extension-conformance.yml@640d5496628fbc88f8f5711ba0ed7fb2793f7179 # v1.0.0
+    uses: wcpos/.github/.github/workflows/extension-conformance.yml@028a816269129a435446adb7b7f0a58e4d944cf0 # v1.0.1
     secrets:
       WCPOS_BOT_PRIVATE_KEY: ${{ secrets.WCPOS_BOT_PRIVATE_KEY }}
